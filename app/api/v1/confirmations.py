@@ -5,28 +5,32 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import Actor, require_active_user
+from app.config import settings
 from app.core.audit import record_audit
 from app.core.limiter import limiter
 from app.core.redis import get_redis
 from app.core.security import decrypt_value, encrypt_value
 from app.database import get_session
 from app.models.steam_account import SteamAccount
+from app.core.steam_throttle import SteamThrottleTimeout
 from app.schemas.confirmation import (
+    BatchJobStartResponse,
+    BatchJobStatusResponse,
     ConfirmationActionRequest,
-    ConfirmationActionResponse,
     ConfirmationItem,
     ConfirmationListResponse,
-    ConfirmationResult,
     SessionLoginRequest,
     SessionStatusResponse,
 )
 from app.services.steam_confirmations import (
     SessionExpiredError,
     SteamConfirmationError,
+    SteamRateLimitedError,
     fetch_confirmations,
     respond_to_confirmation,
     validate_session,
 )
+from app.services.steam_jobs import get_batch_job, start_batch_job
 from app.services.steam_login import (
     InvalidCredentialsError,
     SteamLoginError,
@@ -215,6 +219,8 @@ async def get_confirmations(
             status.HTTP_401_UNAUTHORIZED,
             detail="Steam session expired. Please log in again.",
         )
+    except (SteamRateLimitedError, SteamThrottleTimeout) as e:
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, detail=str(e))
     except SteamConfirmationError as e:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, detail=str(e))
 
@@ -308,6 +314,8 @@ async def _handle_single_action(
                 status.HTTP_401_UNAUTHORIZED,
                 detail="Steam session expired. Please log in again.",
             )
+        except (SteamRateLimitedError, SteamThrottleTimeout) as e:
+            raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, detail=str(e))
         except SteamConfirmationError as e:
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, detail=str(e))
 
@@ -339,6 +347,8 @@ async def _handle_single_action(
             status.HTTP_401_UNAUTHORIZED,
             detail="Steam session expired. Please log in again.",
         )
+    except (SteamRateLimitedError, SteamThrottleTimeout) as e:
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, detail=str(e))
     except SteamConfirmationError as e:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, detail=str(e))
 
@@ -364,8 +374,12 @@ async def _handle_single_action(
     return {"success": success, "confirmation_id": conf_id, "action": action}
 
 
-@router.post("/{account_id}/confirmations/batch", response_model=ConfirmationActionResponse)
-@limiter.limit("5/minute")
+@router.post(
+    "/{account_id}/confirmations/batch",
+    response_model=BatchJobStartResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+@limiter.limit("20/minute")
 async def batch_action(
     request: Request,
     account_id: int,
@@ -373,82 +387,72 @@ async def batch_action(
     session: AsyncSession = Depends(get_session),
     actor: Actor = Depends(require_active_user),
 ):
+    """Start a background batch confirmation job.
+
+    Bulk confirmations are paced through the global Steam throttle (and trade
+    accepts are serialized), so the work runs in the background and the client
+    polls ``GET .../confirmations/batch/{job_id}`` for incremental progress.
+    """
+    if len(data.confirmation_ids) > settings.STEAM_CONFIRMATION_BATCH_MAX:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail=f"Too many confirmations in one batch (max {settings.STEAM_CONFIRMATION_BATCH_MAX}).",
+        )
+
     account = await _get_account_with_access(account_id, session, actor)
     _require_trade_ready(account)
     cookies = _get_session_cookies(account)
     identity_secret = decrypt_value(account.identity_secret_encrypted)
 
-    # Fetch current confirmations to get nonces
-    try:
-        confs = await fetch_confirmations(
-            identity_secret=identity_secret,
-            device_id=account.device_id,
-            steam_id=account.steam_id,
-            session_cookies=cookies,
-        )
-    except SessionExpiredError:
-        account.steam_session_encrypted = None
-        await session.commit()
-        raise HTTPException(
-            status.HTTP_401_UNAUTHORIZED,
-            detail="Steam session expired. Please log in again.",
-        )
-    except SteamConfirmationError as e:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, detail=str(e))
+    state = await start_batch_job(
+        account_id=account.id,
+        account_name=account.account_name,
+        user_id=actor.user_id,
+        actor_type=actor.type,
+        actor_id=actor.id_str,
+        identity_secret=identity_secret,
+        device_id=account.device_id,
+        steam_id=account.steam_id,
+        session_cookies=cookies,
+        action=data.action,
+        confirmation_ids=data.confirmation_ids,
+    )
 
-    conf_map = {c.id: c.nonce for c in confs}
-    results = []
+    return BatchJobStartResponse(
+        job_id=state["job_id"],
+        account_id=account.id,
+        status=state["status"],
+        total=state["total"],
+    )
 
-    for conf_id in data.confirmation_ids:
-        nonce = conf_map.get(conf_id)
-        if not nonce:
-            results.append(ConfirmationResult(
-                id=conf_id,
-                success=False,
-                error="Confirmation not found (may have already been handled)",
-            ))
-            continue
 
-        try:
-            success = await respond_to_confirmation(
-                identity_secret=identity_secret,
-                device_id=account.device_id,
-                steam_id=account.steam_id,
-                session_cookies=cookies,
-                conf_id=conf_id,
-                conf_nonce=nonce,
-                action=data.action,
-            )
-            results.append(ConfirmationResult(id=conf_id, success=success))
+@router.get(
+    "/{account_id}/confirmations/batch/{job_id}",
+    response_model=BatchJobStatusResponse,
+)
+@limiter.limit("300/minute")
+async def batch_status(
+    request: Request,
+    account_id: int,
+    job_id: str,
+    session: AsyncSession = Depends(get_session),
+    actor: Actor = Depends(require_active_user),
+):
+    """Poll progress for a background batch confirmation job."""
+    account = await _get_account_with_access(account_id, session, actor)
 
-            if success:
-                await record_audit(
-                    session,
-                    actor_type=actor.type,
-                    actor_id=actor.id_str,
-                    entity_type="confirmation",
-                    entity_id=None,
-                    action=f"confirmation_{data.action}",
-                    payload={
-                        "account_id": account_id,
-                        "account_name": account.account_name,
-                        "confirmation_id": conf_id,
-                        "batch": True,
-                    },
-                )
-        except SessionExpiredError:
-            account.steam_session_encrypted = None
-            await session.commit()
-            raise HTTPException(
-                status.HTTP_401_UNAUTHORIZED,
-                detail="Steam session expired. Please log in again.",
-            )
-        except SteamConfirmationError as e:
-            results.append(ConfirmationResult(id=conf_id, success=False, error=str(e)))
+    job = await get_batch_job(job_id)
+    if not job or job.get("account_id") != account.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Job not found")
 
-    # Invalidate cache
-    r = await get_redis()
-    await r.delete(f"confirmations:{account_id}")
-    await session.commit()
-
-    return ConfirmationActionResponse(results=results)
+    return BatchJobStatusResponse(
+        job_id=job["job_id"],
+        account_id=job["account_id"],
+        status=job["status"],
+        total=job["total"],
+        completed=job["completed"],
+        succeeded=job["succeeded"],
+        failed=job["failed"],
+        error=job.get("error"),
+        results=job["results"],
+    )

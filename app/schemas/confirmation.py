@@ -24,7 +24,9 @@ class ConfirmationListResponse(BaseModel):
 
 
 class ConfirmationActionRequest(BaseModel):
-    confirmation_ids: list[str] = Field(min_length=1)
+    # max_length is a fixed abuse ceiling; the effective (configurable) limit is
+    # enforced in the endpoint via settings.STEAM_CONFIRMATION_BATCH_MAX.
+    confirmation_ids: list[str] = Field(min_length=1, max_length=500)
     action: Literal["accept", "decline"]
 
 
@@ -36,6 +38,27 @@ class ConfirmationResult(BaseModel):
 
 class ConfirmationActionResponse(BaseModel):
     results: list[ConfirmationResult]
+
+
+class BatchJobStartResponse(BaseModel):
+    """Returned when a bulk confirmation job is accepted for background processing."""
+    job_id: str
+    account_id: int
+    status: str
+    total: int
+
+
+class BatchJobStatusResponse(BaseModel):
+    """Progress snapshot polled by the frontend while a batch job runs."""
+    job_id: str
+    account_id: int
+    status: str  # pending | running | done
+    total: int
+    completed: int
+    succeeded: int
+    failed: int
+    error: str | None = None
+    results: list[ConfirmationResult] = []
 
 
 class SessionLoginRequest(BaseModel):
