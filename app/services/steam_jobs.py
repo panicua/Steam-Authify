@@ -260,11 +260,19 @@ async def _run_batch_job(
             await _save_job(state)
 
         except SessionExpiredError:
-            account = await session.get(SteamAccount, account_id)
-            if account:
-                account.steam_session_encrypted = None
-                account.session_expires_at = None
-            await session.commit()
+            # Clear the dead session defensively — if the session object is in a
+            # bad state (e.g. needs rollback after an earlier failed commit), this
+            # must not throw past the handler and leave the job unfinalized.
+            try:
+                account = await session.get(SteamAccount, account_id)
+                if account:
+                    account.steam_session_encrypted = None
+                    account.session_expires_at = None
+                await _commit_quietly(session)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "Failed to clear expired Steam session for account %s", account_id, exc_info=True
+                )
             _fail_remaining(state, confirmation_ids, "Steam session expired. Please log in again.")
             state["error"] = "session_expired"
             state["status"] = "done"
@@ -289,6 +297,16 @@ async def _run_batch_job(
             state["status"] = "done"
             await _save_job(state)
         finally:
+            # Backstop: never leave a job stuck in "running" — if an except body
+            # itself failed before persisting a terminal state, finalize here so
+            # the frontend's poll resolves instead of spinning until the TTL.
+            if state["status"] != "done":
+                state["status"] = "done"
+                state["error"] = state["error"] or "internal_error"
+                try:
+                    await _save_job(state)
+                except Exception:  # noqa: BLE001
+                    logger.warning("Failed to persist terminal state for job %s", job_id, exc_info=True)
             # Invalidate the cached confirmation list so the next fetch is fresh.
             try:
                 r = await get_redis()

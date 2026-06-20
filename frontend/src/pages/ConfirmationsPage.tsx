@@ -100,6 +100,13 @@ export default function ConfirmationsPage() {
   } | null>(null)
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const bulkRunningRef = useRef(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const initialAccountId = searchParams.get('account')
     ? Number(searchParams.get('account'))
@@ -309,11 +316,12 @@ export default function ConfirmationsPage() {
 
       setBulkProgress({ total, completed: 0, succeeded: 0, failed: 0 })
 
-      // Poll until every job reports "done" (paced ~1.2s; bounded so a stalled
-      // job — e.g. abandoned by a server restart — can't loop forever).
+      // Poll until every job reports "done" (paced ~1.2s). Bound is aligned with
+      // the server-side job TTL (~10 min) so a legitimately long multi-account
+      // batch isn't abandoned early; the loop also stops if the page unmounts.
       const allDone = () => jobs.every((j) => snap[j.jobId].status === 'done')
       let polls = 0
-      while (!allDone() && polls < 300) {
+      while (!allDone() && polls < 520 && mountedRef.current) {
         polls++
         await new Promise((r) => setTimeout(r, 1200))
         await Promise.all(
@@ -328,14 +336,19 @@ export default function ConfirmationsPage() {
                 status: data.status,
                 error: data.error ?? null,
               }
-            } catch {
-              // Job vanished (expired) or errored — stop tracking it.
-              snap[job.jobId].status = 'done'
+            } catch (e: unknown) {
+              // 404 = job genuinely gone (expired) → stop tracking. Any other
+              // error (transient network / limiter 429) → keep polling next tick
+              // so a blip doesn't freeze this job's progress at a stale value.
+              const code = (e as { response?: { status?: number } })?.response?.status
+              if (code === 404) snap[job.jobId].status = 'done'
             }
           })
         )
-        setBulkProgress({ total, ...aggregate() })
+        if (mountedRef.current) setBulkProgress({ total, ...aggregate() })
       }
+
+      if (!mountedRef.current) return
 
       const agg = aggregate()
       setBulkProgress(null)
@@ -356,6 +369,7 @@ export default function ConfirmationsPage() {
       await handleRefresh()
     } finally {
       bulkRunningRef.current = false
+      if (mountedRef.current) setBulkProgress(null) // never leave the bar stuck on an unexpected throw
     }
   }
 

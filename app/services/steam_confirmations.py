@@ -243,14 +243,17 @@ async def validate_session(steam_id: int, session_cookies: dict) -> bool:
                 headers={"User-Agent": _USER_AGENT},
                 follow_redirects=False,
             )
-            # If we get redirected to login page, session is invalid
+            # Only a redirect to the login page is positive proof the session is
+            # dead. Treat any other non-200 (429 rate-limit, 5xx, etc.) as
+            # inconclusive and assume valid — a transient error must never cause
+            # the caller to wipe a working session.
             if resp.status_code in (301, 302):
                 location = resp.headers.get("location", "")
-                if "login" in location.lower():
-                    return False
-            return resp.status_code == 200
+                return "login" not in location.lower()
+            return True
     except httpx.HTTPError:
-        return False
+        # Network/transport error is inconclusive — don't destroy the session.
+        return True
 
 
 class SteamConfirmationError(Exception):
