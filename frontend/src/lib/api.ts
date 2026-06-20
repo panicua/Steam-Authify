@@ -62,6 +62,8 @@ export const confirmations = {
     api.post(`/accounts/${accountId}/confirmations/${confId}/decline`),
   batch: (accountId: number, data: { confirmation_ids: string[]; action: 'accept' | 'decline' }) =>
     api.post(`/accounts/${accountId}/confirmations/batch`, data),
+  batchStatus: (accountId: number, jobId: string) =>
+    api.get(`/accounts/${accountId}/confirmations/batch/${jobId}`),
 }
 
 // --- Steam Sessions ---

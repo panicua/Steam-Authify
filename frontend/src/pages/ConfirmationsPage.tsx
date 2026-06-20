@@ -92,7 +92,21 @@ export default function ConfirmationsPage() {
   const [autoRefresh, setAutoRefresh] = useState(false)
   const [loginAccount, setLoginAccount] = useState<SteamAccount | null>(null)
   const [actionLoading, setActionLoading] = useState<Set<string>>(new Set())
+  const [bulkProgress, setBulkProgress] = useState<{
+    total: number
+    completed: number
+    succeeded: number
+    failed: number
+  } | null>(null)
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const bulkRunningRef = useRef(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const initialAccountId = searchParams.get('account')
     ? Number(searchParams.get('account'))
@@ -252,46 +266,111 @@ export default function ConfirmationsPage() {
   }
 
   const handleBulkAction = async (action: 'accept' | 'decline') => {
-    // Group selected by account
-    const grouped: Record<number, string[]> = {}
-    for (const key of selectedIds) {
-      const [accId, confId] = key.split(':')
-      const id = Number(accId)
-      if (!grouped[id]) grouped[id] = []
-      grouped[id].push(confId)
-    }
-
-    let succeeded = 0
-    let failed = 0
-    for (const [accIdStr, confIds] of Object.entries(grouped)) {
-      try {
-        const { data } = await confirmations.batch(Number(accIdStr), {
-          confirmation_ids: confIds,
-          action,
-        })
-        for (const r of data.results) {
-          if (r.success) succeeded++
-          else failed++
-        }
-      } catch (err: unknown) {
-        const msg =
-          (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
-          `Batch ${action} failed`
-        toast.error(msg)
-        failed += confIds.length
+    if (bulkRunningRef.current) return // guard against double-trigger
+    bulkRunningRef.current = true
+    try {
+      // Group selected by account
+      const grouped: Record<number, string[]> = {}
+      for (const key of selectedIds) {
+        const [accId, confId] = key.split(':')
+        const id = Number(accId)
+        if (!grouped[id]) grouped[id] = []
+        grouped[id].push(confId)
       }
-    }
 
-    if (succeeded > 0) {
-      toast.success(`${succeeded} confirmation(s) ${action === 'accept' ? 'accepted' : 'declined'}`)
+      // Start a background job per account.
+      const jobs: { accountId: number; jobId: string }[] = []
+      let total = 0
+      for (const [accIdStr, confIds] of Object.entries(grouped)) {
+        try {
+          const { data } = await confirmations.batch(Number(accIdStr), {
+            confirmation_ids: confIds,
+            action,
+          })
+          jobs.push({ accountId: Number(accIdStr), jobId: data.job_id })
+          total += data.total
+        } catch (err: unknown) {
+          const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail
+          toast.error(typeof detail === 'string' ? detail : `Batch ${action} failed to start`)
+        }
+      }
+
+      if (jobs.length === 0) return
+
+      // Per-job snapshots persist across ticks, so a finished job keeps
+      // contributing its counts to the aggregate (no backward jumps).
+      type Snap = { completed: number; succeeded: number; failed: number; status: string; error: string | null }
+      const snap: Record<string, Snap> = {}
+      for (const j of jobs) {
+        snap[j.jobId] = { completed: 0, succeeded: 0, failed: 0, status: 'pending', error: null }
+      }
+      const aggregate = () =>
+        Object.values(snap).reduce(
+          (a, s) => ({
+            completed: a.completed + s.completed,
+            succeeded: a.succeeded + s.succeeded,
+            failed: a.failed + s.failed,
+          }),
+          { completed: 0, succeeded: 0, failed: 0 }
+        )
+
+      setBulkProgress({ total, completed: 0, succeeded: 0, failed: 0 })
+
+      // Poll until every job reports "done" (paced ~1.2s). Bound is aligned with
+      // the server-side job TTL (~10 min) so a legitimately long multi-account
+      // batch isn't abandoned early; the loop also stops if the page unmounts.
+      const allDone = () => jobs.every((j) => snap[j.jobId].status === 'done')
+      let polls = 0
+      while (!allDone() && polls < 520 && mountedRef.current) {
+        polls++
+        await new Promise((r) => setTimeout(r, 1200))
+        await Promise.all(
+          jobs.map(async (job) => {
+            if (snap[job.jobId].status === 'done') return
+            try {
+              const { data } = await confirmations.batchStatus(job.accountId, job.jobId)
+              snap[job.jobId] = {
+                completed: data.completed,
+                succeeded: data.succeeded,
+                failed: data.failed,
+                status: data.status,
+                error: data.error ?? null,
+              }
+            } catch (e: unknown) {
+              // 404 = job genuinely gone (expired) → stop tracking. Any other
+              // error (transient network / limiter 429) → keep polling next tick
+              // so a blip doesn't freeze this job's progress at a stale value.
+              const code = (e as { response?: { status?: number } })?.response?.status
+              if (code === 404) snap[job.jobId].status = 'done'
+            }
+          })
+        )
+        if (mountedRef.current) setBulkProgress({ total, ...aggregate() })
+      }
+
+      if (!mountedRef.current) return
+
+      const agg = aggregate()
+      setBulkProgress(null)
+
+      if (agg.succeeded > 0) {
+        toast.success(
+          `${agg.succeeded} confirmation(s) ${action === 'accept' ? 'accepted' : 'declined'}`
+        )
+      }
+      if (jobs.some((j) => snap[j.jobId].error === 'session_expired')) {
+        toast.error('A Steam session expired — please log in again for that account.')
+      } else if (agg.failed > 0) {
+        toast.error(
+          `${agg.failed} confirmation(s) not completed — Steam may be rate-limiting or rejecting them`
+        )
+      }
+      setSelectedIds(new Set())
+      await handleRefresh()
+    } finally {
+      bulkRunningRef.current = false
+      if (mountedRef.current) setBulkProgress(null) // never leave the bar stuck on an unexpected throw
     }
-    if (failed > 0) {
-      toast.error(
-        `${failed} confirmation(s) rejected by Steam — check account trade restrictions`
-      )
-    }
-    setSelectedIds(new Set())
-    await handleRefresh()
   }
 
   if (loading) {
@@ -403,8 +482,39 @@ export default function ConfirmationsPage() {
         );
       })()}
 
+      {/* Bulk progress bar */}
+      {bulkProgress && (
+        <div className="sticky top-0 z-10 mb-4 rounded-lg border bg-background p-4 shadow-sm">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="flex items-center gap-2 text-sm font-medium">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              Confirming {bulkProgress.completed} / {bulkProgress.total}
+            </span>
+            <span className="text-xs text-muted-foreground">
+              {bulkProgress.succeeded} done
+              {bulkProgress.failed > 0 && ` · ${bulkProgress.failed} failed`}
+            </span>
+          </div>
+          <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+            <div
+              className="h-full bg-primary transition-all duration-300"
+              style={{
+                width: `${
+                  bulkProgress.total
+                    ? Math.round((bulkProgress.completed / bulkProgress.total) * 100)
+                    : 0
+                }%`,
+              }}
+            />
+          </div>
+          <p className="mt-2 text-xs text-muted-foreground">
+            Requests are paced to avoid Steam rate-limits — this may take a moment.
+          </p>
+        </div>
+      )}
+
       {/* Bulk action bar */}
-      {selectedIds.size > 0 && (
+      {selectedIds.size > 0 && !bulkProgress && (
         <div className="sticky top-0 z-10 mb-4 flex items-center gap-3 rounded-lg border bg-background p-3 shadow-sm">
           <span className="text-sm font-medium">{selectedIds.size} selected</span>
           <AlertDialog>
